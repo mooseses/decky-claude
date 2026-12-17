@@ -17,6 +17,10 @@ claude.ai/code with Remote Control, or use it on the Deck itself.
   - **Single session** runs `claude --remote-control <name>`. That one session is
     reachable remotely and also usable on the Deck.
   - **Off** runs a plain on-screen Claude Code session.
+- **Clear status**: the button shows Starting…, then turns into Stop Claude. The card
+  above it says when Claude is really connected, still connecting or retrying, and why
+  a start failed. You also get a notification when Claude is connected or has stopped,
+  and the plugin's icon has a dot while it runs (green: connected, yellow: not yet).
 - **Live screen in Quick Access**: see what Claude is showing, press keys
   (Enter, Esc, ↑/↓, Tab, Shift-Tab, y/n, 1–3, Ctrl-C), and send messages with the
   on-screen keyboard.

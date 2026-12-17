@@ -89,6 +89,7 @@ function writeDim(k, secs) {
   SteamClient.System.UpdateSettings(btoa(String.fromCharCode(...b)));
 }
 
+let awakeSaved = null; // the user's own values, as last saved
 const readIdle = async () => Object.assign({}, readClient(), await readDim());
 const writeIdle = async (k, v) => (k in CLIENT_KEYS ? writeClient(k, v) : k in DIM_FIELDS ? writeDim(k, v) : null);
 
@@ -98,13 +99,14 @@ async function applyAwake() {
   const current = await readIdle();
   let saved = await call("get_awake_state");
   if (!saved || typeof saved !== "object") {
-    saved = {};
-    for (const [k, v] of Object.entries(current)) if (typeof v === "number") saved[k] = v;
+    saved = awakeSaved || {};
+    if (!awakeSaved) for (const [k, v] of Object.entries(current)) if (typeof v === "number") saved[k] = v;
     await call("set_awake_state", saved);
   }
   for (const [k, v] of Object.entries(current)) {
     if (v !== 0) { try { await writeIdle(k, 0); } catch (e) { LOG("keep-awake write failed", k, e); } }
   }
+  awakeSaved = saved;
   awakeApplied = true;
   LOG("keep screen on: applied", saved);
 }
@@ -122,6 +124,7 @@ async function restoreAwake() {
     await call("set_awake_state", null);
     LOG("keep screen on: restored", saved);
   }
+  awakeSaved = null;
   awakeApplied = false;
 }
 
@@ -132,32 +135,95 @@ async function restoreAwake() {
 const store = { status: null, config: null, meta: null, listeners: new Set() };
 const emit = () => store.listeners.forEach((fn) => fn());
 window.__claudeRemoteRerender = () => emit();
-let ticking = false, lastUrl = "", lastWaiting = false;
+let seq = 0, shown = 0, awakeBusy = false;
+let lastPhase = null, lastWaiting = false; // lastPhase null: nothing seen yet, so nothing is news
+let deadCount = 0, wasReady = false;
+// What the Start/Stop button is doing: null, "start" or "stop". Kept outside the
+// panel, so it's still right when Quick Access is closed and opened again.
+let op = null;
+let startError = "";
+
+const rcName = () => (store.config && store.config.name) || "Claude";
+
+function announce(st) {
+  if (!st.running) wasReady = false;
+  if (st.phase === "ready" && !wasReady) { // once per start, not on every reconnect
+    wasReady = true;
+    if (lastPhase !== null) toast(st.mode === "session" ? "Claude is running" : `Claude is connected. Pick “${rcName()}” in the Claude app.`);
+  }
+  // Twice in a row: while stopping on purpose, Claude also shows as exited for a moment.
+  deadCount = st.dead ? deadCount + 1 : 0;
+  if (lastPhase === null && st.dead) deadCount = 2; // old news
+  if (deadCount === 2 && lastPhase !== null && op !== "stop" && st.error_kind !== "untrusted") toast(st.error || "Claude stopped");
+  lastPhase = st.phase;
+  if (store.config.notify && st.waiting && !lastWaiting) toast("Claude is waiting for your input");
+  lastWaiting = !!st.waiting;
+}
+
+async function refresh() {
+  const n = ++seq;
+  const [status, cfg] = await Promise.all([call("get_status"), call("get_config")]);
+  if (n < shown) return; // a newer answer is already on screen
+  shown = n;
+  store.status = status;
+  store.config = cfg.config;
+  store.meta = cfg;
+  if (status.running) startError = "";
+  announce(status);
+  emit();
+}
 
 async function tick() {
-  if (ticking) return;
-  ticking = true;
   try {
-    const [status, cfg] = await Promise.all([call("get_status"), call("get_config")]);
-    store.status = status;
-    store.config = cfg.config;
-    store.meta = cfg;
-    if (status.running && status.url && status.url !== lastUrl) {
-      if (!lastUrl) toast(`Remote Control ready: “${cfg.config.name || "Claude"}”`);
-      lastUrl = status.url;
-    }
-    if (!status.running) lastUrl = "";
-    if (cfg.config.notify && status.waiting && !lastWaiting) toast("Claude is waiting for your input");
-    lastWaiting = !!status.waiting;
-    emit();
-
-    const want = !!(status.running && cfg.config.keep_awake);
-    if (want && awakeApplied !== true) await applyAwake();
-    else if (!want && awakeApplied !== false) await restoreAwake();
+    await refresh();
+    if (awakeBusy) return;
+    awakeBusy = true;
+    try {
+      const want = !!(store.status.running && store.config.keep_awake);
+      // On a plugin reload the old copy puts the timers back and clears the saved
+      // values, maybe after this copy has looked: apply again then.
+      if (want && (awakeApplied !== true || !(await call("get_awake_state")))) await applyAwake();
+      else if (!want && awakeApplied !== false) await restoreAwake();
+    } finally { awakeBusy = false; }
   } catch (e) {
     LOG("tick failed", e);
+  }
+}
+
+// The Start/Stop button. Presses while it's busy are ignored, so a double press
+// on Start can't stop Claude again.
+async function toggleClaude() {
+  if (op || !store.status) return;
+  const starting = !store.status.running;
+  op = starting ? "start" : "stop";
+  startError = "";
+  emit();
+  try {
+    const res = await call(starting ? "start" : "stop");
+    if (!res || res.ok === false) {
+      const why = (res && res.message) || "Something went wrong.";
+      if (starting) startError = why;
+      toast(why);
+    } else if (starting) {
+      if (res.note) toast(res.message);
+      // Wait until Claude shows up (or fails) before offering Stop.
+      const began = Date.now();
+      for (;;) {
+        await sleep(600);
+        await refresh().catch(() => {});
+        const st = store.status, waited = Date.now() - began;
+        if (st.dead || st.error_kind || st.phase === "ready" || waited > 4000) break;
+      }
+    } else {
+      await refresh().catch(() => {});
+      toast("Claude stopped");
+    }
+  } catch (e) {
+    toast(`Something went wrong: ${e}`);
   } finally {
-    ticking = false;
+    op = null;
+    emit();
+    tick();
   }
 }
 
@@ -288,6 +354,27 @@ function Card({ color, title, children }) {
     style: { borderLeft: `3px solid ${color}`, background: "rgba(255,255,255,0.04)", borderRadius: "4px",
       padding: "8px 10px", margin: "2px 0 6px", fontSize: "12px", lineHeight: "16px", color: "#dfe3e6", whiteSpace: "pre-wrap" },
   }, title && h("div", { style: { fontWeight: "bold", fontSize: "13px", marginBottom: "3px" } }, title), children);
+}
+
+const spinner = (size) => h(window.DFL.Spinner || "span", { style: { width: size, height: size, flex: "none" } });
+const withMark = (mark, text) => h("div", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: "8px" } }, mark, h("span", null, text));
+const mark = (shape, color) => h("svg", { viewBox: "0 0 10 10", width: "11px", height: "11px", fill: color, style: { flex: "none" } },
+  shape === "play" ? h("path", { d: "M1.5 0l8 5-8 5z" }) : h("rect", { x: 0.5, y: 0.5, width: 9, height: 9, rx: 1 }));
+const busyTitle = (text) => h("span", { style: { display: "flex", alignItems: "center", gap: "8px" } }, spinner("14px"), text);
+
+// Title, colour and text of the status card while Claude runs.
+function runningCard(st, cfg) {
+  const up = st.uptime ? " · " + fmtUptime(st.uptime) : "";
+  if (st.phase === "connecting") return { color: "#ffd479", title: busyTitle("Connecting…"),
+    text: st.mode === "session" ? "Claude has started and is loading." : "Claude has started and is connecting to your account." };
+  if (st.phase === "slow") return { color: "#ffd479", title: busyTitle("Still connecting…"),
+    text: "Claude is running but isn't connected. Check the Wi-Fi." };
+  if (st.phase === "retrying") return { color: "#ffd479", title: busyTitle("Trying again…"),
+    text: "Claude lost its connection or stopped, and restarts by itself in a few seconds." };
+  return { color: "#7bd88f",
+    title: h("span", null, h("span", { style: { color: "#7bd88f" } }, "● "), (st.mode === "session" ? "Running" : "Connected") + up),
+    text: st.mode === "session" ? "Claude is running on this Deck. Tap “Show on screen” to use it."
+      : `Open the Claude app or claude.ai/code on your phone or computer and pick “${cfg.name || "Steam Deck"}”.` };
 }
 
 // ===========================================================================
@@ -607,27 +694,30 @@ function Content() {
       `Claude wants to work in ${tilde(st.cwd)}. It will be able to read, change and run files there. Only say yes for your own projects.`)));
     main.push(h(PanelSectionRow, { key: "ty" }, h(ButtonItem, { layout: "below", disabled: busy, onClick: () => act("answer_trust", true) }, "Yes, I trust it")));
     main.push(h(PanelSectionRow, { key: "tn" }, h(ButtonItem, { layout: "below", disabled: busy, onClick: () => act("answer_trust", false) }, "No")));
+  } else if (op === "stop") {
+    main.push(h(PanelSectionRow, { key: "state" }, h(Card, { color: "#8a9199", title: busyTitle("Stopping…") }, "Closing Claude. Your chats are kept.")));
+  } else if (op === "start" && !st.running) {
+    main.push(h(PanelSectionRow, { key: "state" }, h(Card, { color: "#ffd479", title: busyTitle("Starting…") }, `Opening Claude in ${cfg.cwd}.`)));
   } else if (st.running) {
-    const nm = cfg.name || "Steam Deck";
-    const openIt = `Open the Claude app or claude.ai/code on your phone or computer and pick “${nm}”.`;
-    const ready = st.mode === "session"
-      ? "Claude is running on this Deck. Tap “Show on screen” to use it."
-      : st.mode === "server" && !st.url && st.uptime < 30 ? "Connecting…"
-      : openIt;
-    main.push(h(PanelSectionRow, { key: "run" }, h(Card, { color: "#7bd88f", title: h("span", null, h("span", { style: { color: "#7bd88f" } }, "● "), `Running${st.uptime ? " · " + fmtUptime(st.uptime) : ""}`) }, ready)));
+    const c = runningCard(st, cfg);
+    main.push(h(PanelSectionRow, { key: "state" }, h(Card, { color: c.color, title: c.title }, c.text)));
     if (st.waiting) main.push(h(PanelSectionRow, { key: "w" }, h(Card, { color: "#ffd479", title: "Claude is waiting for you" },
       rc ? "Answer in the Claude app, or open “Show what Claude sees” below." : "Tap “Show on screen” to answer.")));
+  } else if (startError) {
+    main.push(h(PanelSectionRow, { key: "state" }, h(Card, { color: "#ff8a73", title: "Claude didn't start" }, startError)));
   } else if (st.dead || st.error) {
-    main.push(h(PanelSectionRow, { key: "err" }, h(Card, { color: "#ff8a73", title: "Claude stopped" }, st.error || "It exited unexpectedly. Press Start to try again.")));
+    main.push(h(PanelSectionRow, { key: "state" }, h(Card, { color: "#ff8a73", title: "Claude stopped" }, st.error || "It exited unexpectedly. Press Start to try again.")));
   } else {
-    main.push(h(PanelSectionRow, { key: "idle" }, h(Card, { color: "#8a9199", title: "Not running" },
+    main.push(h(PanelSectionRow, { key: "state" }, h(Card, { color: "#8a9199", title: "Not running" },
       rc ? "Press Start, then control Claude from your phone (Claude app) or claude.ai/code."
          : "Press Start to use Claude on this screen.")));
   }
   if (st.error_kind !== "trust_prompt") {
     main.push(h(PanelSectionRow, { key: "go" }, h(ButtonItem, {
-      layout: "below", disabled: busy, onClick: () => act(st.running ? "stop" : "start"),
-    }, busy ? "…" : st.running ? "Stop Claude" : "Start Claude")));
+      layout: "below", disabled: busy, onClick: toggleClaude,
+    }, op ? withMark(spinner("16px"), op === "start" ? "Starting…" : "Stopping…")
+      : st.running ? withMark(mark("stop", "#ff8a73"), "Stop Claude")
+      : withMark(mark("play", "#7bd88f"), "Start Claude"))));
   }
   if (st.exists && (!rc || st.running)) {
     main.push(h(PanelSectionRow, { key: "term" }, h(ButtonItem, {
@@ -778,7 +868,10 @@ function Content() {
 }
 
 function Icon() {
+  const { status } = useStore();
+  const dot = status && status.running ? (status.phase === "ready" ? "#7bd88f" : "#ffd479") : null;
   return h("svg", { viewBox: "0 0 24 24", width: "1em", height: "1em", fill: "currentColor" },
+    dot && h("circle", { cx: 19, cy: 5, r: 4, fill: dot }),
     h("path", { d: "M12 2l1.9 6.1L20 10l-6.1 1.9L12 18l-1.9-6.1L4 10l6.1-1.9z" }),
     h("path", { d: "M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z" }));
 }
