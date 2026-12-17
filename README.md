@@ -30,6 +30,9 @@ claude.ai/code with Remote Control, or use it on the Deck itself.
   sleep timers to "Never" while Claude runs, then restores your values. It only
   restores a timer you haven't changed in the meantime. The saved values survive
   a crash or reboot.
+- **Close Claude when the lid closes** (devices with a lid, off by default): ends every
+  Claude Code session of your user, including ones started in a terminal. Chats are
+  kept and can be continued. Nothing is started again when you open the lid.
 - **Claude Code options**: project folder, session name, model, effort,
   permission mode, continue last conversation, and Claude in Chrome. Server mode
   adds spawn mode and max sessions. Sessions add extra folders, an

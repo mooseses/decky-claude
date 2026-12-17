@@ -24,6 +24,7 @@ import re
 import shlex
 import secrets
 import shutil
+import signal
 import socket
 import html as htmllib
 import time
@@ -64,6 +65,7 @@ DEFAULT_CONFIG = {
     "keep_awake": True,
     "autostart": False,
     "auto_restart": True,         # server mode: restart if it crashes after running a while
+    "stop_on_lid": False,         # closing the lid ends every Claude session of this user
     "notify": True,               # toast when Claude is waiting for input
     "claude_path": "",
     "terminal_appid": 0,          # Steam shortcut created for "Claude Terminal"
@@ -85,6 +87,11 @@ def _user():
         return pwd.getpwnam(name)
     except KeyError:
         return pwd.getpwuid(os.getuid())
+
+
+LID_CLOSED_RE = re.compile(r"'LidClosed': <true>")
+# `claude <command>` that is not a session: never cut these off halfway.
+NOT_SESSIONS = {"auth", "install", "update", "upgrade", "doctor", "mcp", "plugin", "agents", "setup-token"}
 
 
 class Plugin:
@@ -195,6 +202,8 @@ class Plugin:
 
     async def _main(self):
         decky.logger.info("Decky Claude backend loaded")
+        if self._has_lid():
+            self._lid_task = asyncio.create_task(self._watch_lid())
         cfg = self._load_config()
         if cfg.get("autostart"):
             st = await self.get_status()
@@ -204,6 +213,8 @@ class Plugin:
                 decky.logger.info(f"autostart: {res}")
 
     async def _unload(self):
+        if self._lid_task:
+            self._lid_task.cancel()
         # The session lives in its own user scope; leave it running.
         decky.logger.info("Decky Claude backend unloading (session left running)")
 
@@ -220,6 +231,7 @@ class Plugin:
             "efforts": EFFORTS,
             "plugin_dir": self._plugin_dir(),
             "home": self._home(),
+            "has_lid": self._has_lid(),
         }
 
     async def set_config(self, updates):
@@ -390,6 +402,117 @@ class Plugin:
                 break
         await self._tmux("kill-session", "-t", SESSION)
         return {"ok": True, "message": "Stopped"}
+
+    # ------------------------------------------------------------- lid closed
+
+    _lid_task = None
+
+    @staticmethod
+    def _has_lid(path="/proc/bus/input/devices"):
+        try:
+            with open(path) as f:
+                # SW_LID is bit 0 of a device's switches
+                return any(int(l.split("=")[1].split()[-1], 16) & 1 for l in f if l.startswith("B: SW="))
+        except (OSError, ValueError, IndexError):
+            return False
+
+    async def _watch_lid(self):
+        """Follow logind's LidClosed property (no root or input device access needed)."""
+        while True:
+            proc = None
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "gdbus", "monitor", "--system", "--dest", "org.freedesktop.login1",
+                    "--object-path", "/org/freedesktop/login1", env=self._env(),
+                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL)
+                async for line in proc.stdout:
+                    if LID_CLOSED_RE.search(line.decode("utf-8", "replace")) and self._load_config()["stop_on_lid"]:
+                        await self._lid_closed()
+            except FileNotFoundError:
+                decky.logger.warning("gdbus is missing: can't tell when the lid closes")
+                return
+            except Exception:  # noqa: BLE001 - keep watching
+                decky.logger.exception("lid watcher failed")
+            finally:
+                if proc and proc.returncode is None:
+                    proc.kill()
+            await asyncio.sleep(10)
+
+    async def _lid_closed(self):
+        # Hold off sleep until everything is closed (logind allows 5 s by default).
+        # The lock goes away with this process, at the latest after 10 s.
+        lock = None
+        try:
+            lock = await asyncio.create_subprocess_exec(
+                "systemd-inhibit", "--what=sleep", "--mode=delay", "--who=Decky Claude",
+                "--why=Closing Claude sessions", "sleep", "10", env=self._env(),
+                start_new_session=True,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        except OSError as e:
+            decky.logger.info(f"no sleep delay: {e}")
+        try:
+            await self.stop_all()
+        finally:
+            if lock and lock.returncode is None:
+                # the lock is shared with the child: end both
+                try:
+                    os.killpg(lock.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                await lock.wait()
+
+    def _session_pids(self, claude, proc="/proc"):
+        """Every Claude Code session of this user, wherever it was started."""
+        real = os.path.realpath(claude)
+        # native installs keep one file per version: an older one may still be running
+        versions = os.path.join(self._home(), ".local/share/claude/versions") + os.sep
+        pids = []
+        for d in os.listdir(proc):
+            if not d.isdigit() or int(d) == os.getpid():
+                continue
+            base = os.path.join(proc, d)
+            try:
+                if os.stat(base).st_uid != _user().pw_uid:
+                    continue
+                exe = os.readlink(os.path.join(base, "exe")).removesuffix(" (deleted)")
+                with open(os.path.join(base, "cmdline"), "rb") as f:
+                    args = f.read().decode("utf-8", "replace").split("\0")[1:]
+            except OSError:
+                continue
+            if exe != real and not exe.startswith(versions):
+                continue
+            if args and args[0] in NOT_SESSIONS:
+                continue
+            pids.append(int(d))
+        return pids
+
+    async def stop_all(self):
+        """End the plugin's session and every other Claude session of this user."""
+        claude = self._find_claude(self._load_config())
+        # The plugin's own first: its restart loop must not bring Claude back.
+        had_own = await self._session_exists()
+        if had_own:
+            await self._tmux("kill-session", "-t", SESSION)
+        pids = self._session_pids(claude) if claude else []
+        self._signal(pids, signal.SIGTERM)
+        for _ in range(30):
+            if not pids:
+                break
+            await asyncio.sleep(0.1)
+            left = set(self._session_pids(claude))
+            pids = [p for p in pids if p in left]
+        self._signal(pids, signal.SIGKILL)
+        decky.logger.info(f"closed all Claude sessions (own: {had_own}, had to force: {len(pids)})")
+        return {"ok": True, "message": "Closed all Claude sessions"}
+
+    @staticmethod
+    def _signal(pids, sig):
+        for p in pids:
+            try:
+                os.kill(p, sig)
+            except ProcessLookupError:
+                pass
 
     async def restart(self):
         launch = self._read_json(self._launch_path()) or {}

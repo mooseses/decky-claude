@@ -652,6 +652,8 @@ function Content() {
       description: rc ? "Remote Control: chat with Claude in the Claude app or at claude.ai/code." : "Off: Claude only runs on this screen." }),
     h(Toggle, { label: "Keep screen on while Claude runs", field: "keep_awake", cfg, save,
       description: "Stops the Deck from dimming or sleeping. Your settings come back when Claude stops." }),
+    store.meta && store.meta.has_lid ? h(Toggle, { label: "Close Claude when the lid closes", field: "stop_on_lid", cfg, save,
+      description: "Ends every Claude session on this device, also ones in a terminal. Chats are kept." }) : null,
   ));
 
   // ------------------------------------------------------------ chats
