@@ -93,6 +93,7 @@ const readIdle = async () => Object.assign({}, readClient(), await readDim());
 const writeIdle = async (k, v) => (k in CLIENT_KEYS ? writeClient(k, v) : k in DIM_FIELDS ? writeDim(k, v) : null);
 
 let awakeApplied = null; // null = unknown, first tick decides
+let restoreTries = 0;
 
 async function applyAwake() {
   const current = await readIdle();
@@ -113,12 +114,19 @@ async function restoreAwake() {
   const saved = await call("get_awake_state");
   if (saved && typeof saved === "object") {
     const current = await readIdle();
+    const left = {}; // not readable yet (Steam is still starting): keep them for the next try
     for (const [k, v] of Object.entries(saved)) {
+      if (typeof current[k] !== "number") { left[k] = v; continue; }
       // Only undo our own change: if the user picked another value meanwhile, keep theirs.
       if (current[k] === 0 && typeof v === "number" && v !== 0) {
-        try { await writeIdle(k, v); } catch (e) { LOG("keep-awake restore failed", k, e); }
+        try { await writeIdle(k, v); } catch (e) { left[k] = v; LOG("keep-awake restore failed", k, e); }
       }
     }
+    if (Object.keys(left).length && restoreTries++ < 24) {
+      await call("set_awake_state", left);
+      return; // awakeApplied stays as it is, so the next tick tries again
+    }
+    restoreTries = 0;
     await call("set_awake_state", null);
     LOG("keep screen on: restored", saved);
   }
@@ -342,8 +350,19 @@ function Setup({ setup, onDone, refresh, preview }) {
     setBusy(false);
     if (r.ok) { setCode(""); setPhone(null); setTyping(false); setLogin({ active: true }); } else if (!preview) toast(r.message);
   }, []);
-  // Get a sign-in link ready as soon as step 2 opens (this never signs anyone out).
-  useEffect(() => { if (!preview && step === 2 && !login) startLogin(); }, [step]);
+  // Closing Quick Access unmounts this panel: pick up an install or sign-in that is still going.
+  // Otherwise get a sign-in link ready as soon as step 2 opens (this never signs anyone out).
+  useEffect(() => {
+    if (preview) return;
+    if (step === 1 && !inst) pcall("install_status").then((r) => { if (r.running) setInst(r); }).catch(() => {});
+    if (step === 2 && !login) {
+      pcall("login_status").then((r) => {
+        if (r.logged_in) refresh();
+        else if (r.active) setLogin(r);
+        else startLogin();
+      }).catch(() => startLogin());
+    }
+  }, [step]);
 
   useEffect(() => {
     if (preview) return;
@@ -408,14 +427,17 @@ function Setup({ setup, onDone, refresh, preview }) {
       if (login.error) rows.push(h(PanelSectionRow, { key: "e" }, h(Card, { color: "#ff8a73" }, login.error)));
       if (login.phone_sent) rows.push(h(PanelSectionRow, { key: "ps" }, h(Card, { color: "#7bd88f" }, "Got the code from your phone — finishing…")));
       // Option A (recommended): phone — passkeys and password managers work there
-      if (phone) {
+      if (phone && !phone.qr) {
+        // no qrencode on this system
+        rows.push(h(PanelSectionRow, { key: "qrt" }, small(`Open this address on your phone:\n${phone.link}`, "#fff")));
+      } else if (phone) {
         rows.push(h(PanelSectionRow, { key: "qr" }, h("div", { style: { display: "flex", justifyContent: "center", padding: "4px 0" } },
           h("img", { src: phone.qr, style: { width: "180px", height: "180px", background: "#fff", borderRadius: "6px", imageRendering: "pixelated" } }))));
       } else {
         rows.push(h(PanelSectionRow, { key: "qrw" }, small("Making the QR code…")));
       }
       rows.push(h(PanelSectionRow, { key: "pa" }, small(
-        "1. Scan with your phone's camera (same Wi-Fi as the Deck)\n2. Sign in, then tap Copy code\n3. Paste it on the page and tap Send — done")));
+        `1. ${phone && !phone.qr ? "Open it in your phone's browser" : "Scan with your phone's camera"} (same Wi-Fi as the Deck)\n2. Sign in, then tap Copy code\n3. Paste it on the page and tap Send — done`)));
       // Option B: right here (no code, but Steam's browser can't use passkeys)
       rows.push(h(PanelSectionRow, { key: "deck" }, h(ButtonItem, {
         layout: "below",
@@ -434,7 +456,7 @@ function Setup({ setup, onDone, refresh, preview }) {
           setTimeout(async () => setLogin(await pcall("login_status")), 1500);
         } }, "Finish sign-in")));
       }
-      rows.push(h(PanelSectionRow, { key: "c" }, h(ButtonItem, { layout: "below", onClick: async () => { await pcall("login_cancel"); setLogin(null); setPhone(null); } }, "Cancel")));
+      rows.push(h(PanelSectionRow, { key: "c" }, h(ButtonItem, { layout: "below", onClick: async () => { await pcall("login_cancel"); setLogin({ active: false, error: "Sign-in was cancelled." }); setPhone(null); } }, "Cancel")));
     }
   }
 
@@ -512,6 +534,7 @@ function Content() {
   useEffect(() => { if (pvAdv) setAdvanced(true); }, [pvAdv]);
   const doReset = useCallback(async (deleteData) => {
     try {
+      await call("stop"); // first: while Claude runs, the next tick would switch the timers off again
       if (awakeApplied) await restoreAwake().catch(() => {});
       const appid = store.config && store.config.terminal_appid;
       if (appid) { try { SteamClient.Apps.RemoveShortcut(appid); } catch (e) {} }

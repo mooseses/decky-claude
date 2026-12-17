@@ -1,6 +1,8 @@
 #!/bin/bash
 # Launched by the "Claude Terminal" Steam shortcut: shows the plugin's Claude
 # session full-screen. Detach with Ctrl-b d (Claude keeps running).
+# Steam's PATH has no ~/.local/bin, where tmux may be on systems without their own
+PATH="$PATH:$HOME/.local/bin"
 SOCK="/run/user/$(id -u)/decky-claude.sock"
 if tmux -S "$SOCK" has-session -t claude 2>/dev/null; then
   exec tmux -S "$SOCK" attach -t claude

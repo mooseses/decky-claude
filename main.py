@@ -73,10 +73,11 @@ DEFAULT_CONFIG = {
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(\x07|\x1b\\)|\r")
 URL_RE = re.compile(r"https://claude\.ai/code[^\s'\"<>)\]│]*")
 WAITING_RE = re.compile(
-    r"(Do you want to|Enter to confirm|Yes, I trust this folder|❯ \d+\.|\(y/n\)|\[y/N\]|\[Y/n\]"
-    r"|Press Enter to|Esc to cancel)"
+    r"(Do you want to|[Ee]nter to confirm|Yes, I trust this folder|❯ \d+\.|Press Enter to|[Ee]sc to cancel"
+    # only while unanswered: the question stays on screen with the answer behind it
+    r"|(?:\(y/n\)|\[y/N\]|\[Y/n\])\s*\Z)"
 )
-TRUST_YN_RE = re.compile(r"Trust .+\? \[y/N\]")
+TRUST_YN_RE = re.compile(r"Trust .+\? \[y/N\]\s*\Z")
 
 
 def _user():
@@ -196,7 +197,7 @@ class Plugin:
     async def _main(self):
         decky.logger.info("Decky Claude backend loaded")
         cfg = self._load_config()
-        if cfg.get("autostart"):
+        if self._first_load_since_boot() and cfg.get("autostart"):
             st = await self.get_status()
             if not st["running"]:
                 await asyncio.sleep(10)  # let the network come up on boot
@@ -209,6 +210,24 @@ class Plugin:
 
     async def _uninstall(self):
         await self._tmux("kill-server")
+
+    def _first_load_since_boot(self):
+        """Decky also reloads plugins while the Deck is on: a stopped Claude stays stopped then."""
+        path = os.path.join(self._dirs()[1], "boot_id")
+        try:
+            with open("/proc/sys/kernel/random/boot_id") as f:
+                boot = f.read().strip()
+        except OSError:
+            return True
+        try:
+            with open(path) as f:
+                if f.read().strip() == boot:
+                    return False
+        except OSError:
+            pass
+        with open(path, "w") as f:
+            f.write(boot)
+        return True
 
     # ------------------------------------------------------------- config API
 
@@ -596,7 +615,7 @@ class Plugin:
                     and "http" not in l and "browser" not in l.lower()]
             if msgs:
                 err = msgs[-1].strip()
-        return {"active": not p["dead"], "phone_sent": self._phone_sent, "url": url, "deck_url": deck_url or url, "qr": qr, "logged_in": logged,
+        return {"active": not p["dead"], "phone_sent": self._phone_sent and not err, "url": url, "deck_url": deck_url or url, "qr": qr, "logged_in": logged,
                 "waiting_code": "paste code" in low, "error": err, "lines": p["lines"][-4:]}
 
     async def login_code(self, code):
